@@ -170,7 +170,7 @@ class ChatRequest(BaseModel):
     system_prompt: Optional[str] = None
     max_tokens: Optional[int] = None
     temperature: Optional[float] = None
-    workload: str = "llm-chat"
+    workload: str = "auto"
 
 
 class ImageRequest(BaseModel):

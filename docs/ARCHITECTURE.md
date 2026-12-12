@@ -33,7 +33,7 @@ client = Client(
 result = client.chat(prompt, system_prompt=None, max_tokens=None)
 for event in client.chat_stream(prompt):
     print(event.content)
-result = client.generate_image(prompt, width=1024, height=1024)
+result = client.generate_image(prompt, width=512, height=512)
 
 # Job management
 job = client.create_job(workload, input)
@@ -68,23 +68,27 @@ async with AsyncClient(api_key="ak_xxx") as client:
 ```python
 class Job:
     id: str
-    status: JobStatus  # PENDING, QUEUED, RUNNING, COMPLETED, FAILED
-    workload_id: int
+    state: JobState  # SUBMITTED, QUEUED, ASSIGNED, STARTED, STREAMING, RETRYING,
+                     # SUCCEEDED, FAILED, CANCELLED, EXPIRED
+    workload: str | None  # Cargo slug
     input: dict
-    output: str | None
+    output: JobOutput | None  # text, result (image or container result), events
     error: str | None
-    usage: Usage | None
+    created_at / started_at / completed_at: datetime | None
 ```
 
 ### StreamEvent
 ```python
 class StreamEvent:
-    type: StreamEventType  # TOKEN, STATUS, PROGRESS, IMAGE, ERROR, DONE
+    type: StreamEventType  # TOKEN, STATUS, PROGRESS, IMAGE, RESULT, ERROR, DONE
     content: str | None
+    state: str | None
     step: int | None
     total: int | None
-    image_data: str | None
-    usage: Usage | None
+    image_data: str | None  # with image_format, width, height, seed
+    result: dict | None
+    output: JobOutput | None  # on DONE, for a Job that had already finished
+    usage: Usage | None  # chat streams
 ```
 
 ## Exception Hierarchy

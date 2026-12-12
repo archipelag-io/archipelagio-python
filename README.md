@@ -32,8 +32,8 @@ for event in client.chat_stream("Tell me a story"):
         print(event.content, end="", flush=True)
 
 # Image generation
-image = client.generate_image(prompt="a sunset over mountains", width=1024, height=1024)
-# image.image_data contains base64-encoded PNG
+image = client.generate_image(prompt="a sunset over mountains")
+# image.image_data contains a base64-encoded PNG (512x512, Stable Diffusion 1.5)
 ```
 
 ## Async Usage
@@ -162,12 +162,14 @@ and handle `message["tool_calls"]` yourself.
 result = client.generate_image(
     prompt="a cat astronaut on mars",
     negative_prompt="blurry, low quality",
-    width=1024,
-    height=1024,
-    steps=30,
+    width=512,  # 256 to 1024, a multiple of 8
+    height=512,
+    steps=20,
     guidance_scale=7.5,
     seed=42,  # For reproducibility
 )
+# The default Cargo is "diffusers-stable-diffusion" (Stable Diffusion 1.5);
+# pass workload="..." for another image Cargo.
 
 # Save image
 import base64
@@ -182,16 +184,16 @@ with open("output.png", "wb") as f:
 # Create multiple jobs
 jobs = client.batch(
     [
-        {"workload": "sdxl", "input": {"prompt": "a cat"}},
-        {"workload": "sdxl", "input": {"prompt": "a dog"}},
-        {"workload": "sdxl", "input": {"prompt": "a bird"}},
+        {"workload": "diffusers-stable-diffusion", "input": {"prompt": "a cat"}},
+        {"workload": "diffusers-stable-diffusion", "input": {"prompt": "a dog"}},
+        {"workload": "diffusers-stable-diffusion", "input": {"prompt": "a bird"}},
     ]
 )
 
 # Wait for all to complete
 results = client.wait_all(jobs)
 for job in results:
-    print(f"Job {job.id}: {job.status}")
+    print(f"Job {job.id}: {job.state}")
 ```
 
 ### Low-Level Job API
@@ -202,21 +204,24 @@ job = client.create_job(
     workload="gguf-qwen3.5-9b", input={"messages": [{"role": "user", "content": "Hello!"}]}
 )
 
-# Check status
+# Check its state: queued, assigned, started, streaming, succeeded, failed,
+# cancelled, expired, ...
 job = client.get_job(job.id)
-print(job.status)
+print(job.state)
 
-# Wait for completion
+# Wait until it finishes; raises JobFailedError if it failed, was cancelled
+# or expired (error_code is the state)
 job = client.wait_for_job(job.id, timeout=120)
+print(job.text)  # streamed text; job.result holds an image or container result
 
-# Stream output
+# Stream events: status, token, progress, image, result, then done
 for event in client.stream_job(job.id):
-    print(event)
+    print(event.type, event.content or event.state or "")
 
-# Cancel job
+# Cancel a job that has not finished
 client.cancel_job(job.id)
 
-# List recent jobs
+# List recent jobs (up to 100)
 jobs = client.list_jobs(limit=10)
 ```
 
@@ -226,11 +231,11 @@ jobs = client.list_jobs(limit=10)
 # List available Cargos
 workloads = client.list_workloads()
 for w in workloads:
-    print(f"{w.slug}: {w.name} (${w.price_per_job} credits)")
+    print(f"{w.slug}: {w.name} ({w.price_per_job} credits per Job)")
 
-# Get workload details
-workload = client.get_workload("sdxl")
-print(f"Requires {workload.required_vram_mb}MB VRAM")
+# Get Cargo details
+workload = client.get_workload("diffusers-stable-diffusion")
+print(f"Requires {workload.required_vram_mb} MB VRAM")
 ```
 
 ### Account

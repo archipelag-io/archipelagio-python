@@ -5,6 +5,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
 The Job, Cargo, account and API key calls now match the Coordinator API. Before this, they read a `data` wrapper the API never sends, so each of them failed.
 
 ### Changed

@@ -8,7 +8,7 @@ from archipelag.exceptions import (
     NotFoundError,
     RateLimitError,
 )
-from archipelag.models import Job, JobStatus, StreamEvent, StreamEventType, Usage
+from archipelag.models import Job, JobState, StreamEvent, StreamEventType, Usage
 
 
 class TestModels:
@@ -18,20 +18,26 @@ class TestModels:
         """Test Job.is_complete property."""
         job = Job(
             id="job-123",
-            workload_id=1,
-            status=JobStatus.COMPLETED,
+            state="succeeded",
+            workload="gguf-qwen3.5-4b",
             input={"prompt": "test"},
+            output={"text": "hi"},
             created_at="2024-01-01T00:00:00Z",
         )
         assert job.is_complete is True
         assert job.is_success is True
+        assert job.status == JobState.SUCCEEDED
+        assert job.text == "hi"
 
-        job.status = JobStatus.RUNNING
+        job.state = JobState.STREAMING
         assert job.is_complete is False
 
-        job.status = JobStatus.FAILED
+        job.state = JobState.FAILED
         assert job.is_complete is True
         assert job.is_success is False
+
+        for state in ("cancelled", "expired"):
+            assert Job(id="j", state=state).is_complete is True
 
     def test_usage_model(self):
         """Test Usage model."""

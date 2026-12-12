@@ -8,19 +8,30 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
-class JobStatus(str, Enum):
-    """Job execution status."""
+class JobState(str, Enum):
+    """A Job's state, as the Coordinator reports it."""
 
-    PENDING = "pending"
+    SUBMITTED = "submitted"
     QUEUED = "queued"
-    RUNNING = "running"
-    COMPLETED = "completed"
+    ASSIGNED = "assigned"
+    STARTED = "started"
+    STREAMING = "streaming"
+    RETRYING = "retrying"
+    SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
-    TIMEOUT = "timeout"
+    EXPIRED = "expired"
+
+
+# The name before 0.3.0
+JobStatus = JobState
+
+TERMINAL_JOB_STATES = frozenset(
+    {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED, JobState.EXPIRED}
+)
 
 
 class RuntimeType(str, Enum):
@@ -39,45 +50,68 @@ class Usage(BaseModel):
     credits_used: float = 0.0
 
 
+class JobOutput(BaseModel):
+    """
+    A Job's stored output.
+
+    ``text`` is the streamed text (LLM Cargos). ``result`` is the result
+    object of an image Cargo (``{"type": "result", "image": "<base64>",
+    "format": "png", ...}``) or of a container Cargo. ``events`` holds
+    further objects the Cargo reported.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    text: Optional[str] = None
+    result: Optional[dict[str, Any]] = None
+    events: list[Any] = []
+
+
 class Job(BaseModel):
-    """Job information."""
+    """A Job, as ``GET /api/v1/jobs/:id`` returns it."""
 
     id: str
-    workload_id: int
-    workload_slug: Optional[str] = None
-    status: JobStatus
-    input: dict[str, Any]
-    output: Optional[str] = None
+    state: JobState
+    workload: Optional[str] = None  # Cargo slug
+    input: dict[str, Any] = {}
+    output: Optional[JobOutput] = None
     error: Optional[str] = None
-    created_at: datetime
+    created_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
-    duration_ms: Optional[int] = None
-    usage: Optional[Usage] = None
+
+    @property
+    def status(self) -> JobState:
+        """The Job's state (the name before 0.3.0)."""
+        return self.state
 
     @property
     def is_complete(self) -> bool:
         """Check if job is in a terminal state."""
-        return self.status in (
-            JobStatus.COMPLETED,
-            JobStatus.FAILED,
-            JobStatus.CANCELLED,
-            JobStatus.TIMEOUT,
-        )
+        return self.state in TERMINAL_JOB_STATES
 
     @property
     def is_success(self) -> bool:
         """Check if job completed successfully."""
-        return self.status == JobStatus.COMPLETED
+        return self.state == JobState.SUCCEEDED
+
+    @property
+    def text(self) -> str:
+        """The Job's streamed text, or "" when it has none."""
+        return (self.output.text if self.output else None) or ""
+
+    @property
+    def result(self) -> Optional[dict[str, Any]]:
+        """The Job's result object, if it has one."""
+        return self.output.result if self.output else None
 
 
-class JobOutput(BaseModel):
-    """Job output chunk for streaming."""
+class CancelJobResult(BaseModel):
+    """Answer to cancelling a Job."""
 
-    job_id: str
-    seq: int
-    chunk: str
-    is_final: bool = False
+    id: str
+    state: JobState
+    message: Optional[str] = None
 
 
 class StreamEventType(str, Enum):
@@ -87,19 +121,34 @@ class StreamEventType(str, Enum):
     STATUS = "status"
     PROGRESS = "progress"
     IMAGE = "image"
+    RESULT = "result"
     ERROR = "error"
     DONE = "done"
 
 
 class StreamEvent(BaseModel):
-    """A streaming event from a job."""
+    """
+    A streaming event from a job.
+
+    From ``stream_job``: ``status`` (``state``), ``token`` (``content``),
+    ``progress`` (``step``, ``total``), ``image`` (``image_data``,
+    ``image_format``, ``width``, ``height``, ``seed``), ``result``
+    (``result``, a container Cargo's result object), ``done`` (``state``,
+    and ``output`` for a Job that had already finished) and ``error``.
+    """
 
     type: StreamEventType
     content: Optional[str] = None
+    state: Optional[str] = None
     step: Optional[int] = None
     total: Optional[int] = None
     image_data: Optional[str] = None
     image_format: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    seed: Optional[int] = None
+    result: Optional[dict[str, Any]] = None
+    output: Optional[JobOutput] = None
     error: Optional[str] = None
     usage: Optional[Usage] = None
 
@@ -123,41 +172,58 @@ class ImageResult(BaseModel):
     height: int
     seed: Optional[int] = None
     job_id: str
-    usage: Usage
+    # Jobs carry no usage; kept so code that read it does not break
+    usage: Optional[Usage] = None
 
 
 class Workload(BaseModel):
-    """Workload information."""
+    """A Cargo in the catalog (``/api/v1/workloads``)."""
 
-    id: int
-    name: str
     slug: str
+    name: str
     description: Optional[str] = None
-    runtime_type: RuntimeType
-    required_vram_mb: Optional[int] = None
-    required_ram_mb: Optional[int] = None
-    price_per_job: float
-    is_enabled: bool = True
+    runtime_type: str
+    requirements: dict[str, Any] = {}
+    pricing: dict[str, Any] = {}
+
+    @property
+    def required_vram_mb(self) -> Optional[int]:
+        return self.requirements.get("vram_mb")
+
+    @property
+    def required_ram_mb(self) -> Optional[int]:
+        return self.requirements.get("ram_mb")
+
+    @property
+    def price_per_job(self) -> float:
+        """Credits per Job."""
+        return float(self.pricing.get("per_job") or 0)
 
 
 class ApiKey(BaseModel):
-    """API key information."""
+    """API key information (the key itself is only returned on creation)."""
 
-    id: str
-    name: str
-    prefix: str  # First 8 chars of key
-    created_at: datetime
+    id: int
+    name: Optional[str] = None
+    key_prefix: str
+    scopes: list[str] = []
+    created_at: Optional[datetime] = None
     last_used_at: Optional[datetime] = None
-    expires_at: Optional[datetime] = None
+
+    @property
+    def prefix(self) -> str:
+        """The key's first characters (the name before 0.3.0)."""
+        return self.key_prefix
 
 
 class Account(BaseModel):
-    """User account information."""
+    """Your account (``/api/v1/account``)."""
 
-    id: str
+    id: int
     email: str
+    name: Optional[str] = None
     credits: float
-    created_at: datetime
+    role: Optional[str] = None
 
 
 # Request models
@@ -178,13 +244,13 @@ class ImageRequest(BaseModel):
 
     prompt: str
     negative_prompt: Optional[str] = None
-    width: int = 1024
-    height: int = 1024
-    steps: int = 30
+    width: int = 512
+    height: int = 512
+    steps: int = 20
     guidance_scale: float = 7.5
     seed: Optional[int] = None
     scheduler: Optional[str] = None
-    workload: str = "sdxl"
+    workload: str = "diffusers-stable-diffusion"
 
 
 class JobCreateRequest(BaseModel):

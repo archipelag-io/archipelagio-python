@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Any, AsyncIterator, Callable, Iterator, Optional, Sequence, Union
 
 import httpx
-from httpx_sse import EventSource, aconnect_sse, connect_sse
+from httpx_sse import EventSource
 
 from archipelag.exceptions import (
     ArchipelagError,
@@ -28,10 +28,11 @@ from archipelag.models import (
     BatchConfig,
     BatchJob,
     BatchProgress,
+    CancelJobResult,
     ChatResult,
     ImageResult,
     Job,
-    JobStatus,
+    JobState,
     StreamEvent,
     StreamEventType,
     Usage,
@@ -53,6 +54,9 @@ STREAM_ACCEPT = "text/event-stream, application/json"
 DEFAULT_TIMEOUT = 60.0
 # Chat completions wait for an Island to generate the whole answer
 CHAT_TIMEOUT = 180.0
+# A Job stream can be quiet while the Job waits for an Island; the
+# Coordinator ends it with a timeout event after 5 minutes
+JOB_STREAM_TIMEOUT = 330.0
 
 ToolLike = Union[Tool, Callable[..., Any], dict[str, Any]]
 
@@ -106,6 +110,164 @@ def _tools_by_name(tools: Sequence[Union[Tool, Callable[..., Any]]]) -> dict[str
     return {t.name: t for t in resolved}
 
 
+# An image Cargo's image can be stored a moment after its Job succeeded
+IMAGE_WAIT = 10.0
+IMAGE_POLL = 0.5
+
+
+def _raise_for_status(response: httpx.Response) -> dict[str, Any]:
+    """Return the JSON body of a 2xx response; raise the matching error otherwise."""
+    if response.status_code in (200, 201):
+        data: dict[str, Any] = response.json()
+        return data
+
+    errors: Optional[dict[str, Any]] = None
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+
+    message = response.text
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            # Chat completions: {"error": {"message": ...}}
+            message = error.get("message") or message
+        else:
+            # Everything else: {"error": "code", "message": ...}
+            message = body.get("message") or error or message
+        details = body.get("details") or body.get("errors")
+        errors = details if isinstance(details, dict) else None
+
+    status = response.status_code
+    if status == 401:
+        raise AuthenticationError(message, status_code=401)
+    elif status == 402:
+        raise InsufficientCreditsError(message, status_code=402)
+    elif status == 404:
+        raise NotFoundError(message, status_code=404)
+    elif status in (400, 422):
+        raise ValidationError(message, errors=errors, status_code=status)
+    elif status == 429:
+        retry_after = response.headers.get("Retry-After")
+        raise RateLimitError(
+            message,
+            retry_after=int(retry_after) if retry_after else None,
+            status_code=429,
+        )
+    else:
+        raise ArchipelagError(message, status_code=status)
+
+
+def _finished(job: Job) -> Job:
+    """Return a succeeded Job; raise JobFailedError for any other end."""
+    if job.state != JobState.SUCCEEDED:
+        state = job.state.value
+        raise JobFailedError(
+            job.error or f"Job {state}",
+            job_id=job.id,
+            error_code=state,
+        )
+    return job
+
+
+def _image_input(
+    prompt: str,
+    negative_prompt: Optional[str],
+    width: int,
+    height: int,
+    steps: int,
+    guidance_scale: float,
+    seed: Optional[int],
+) -> dict[str, Any]:
+    input_data: dict[str, Any] = {
+        "prompt": prompt,
+        "width": width,
+        "height": height,
+        "steps": steps,
+        "guidance_scale": guidance_scale,
+    }
+    if negative_prompt:
+        input_data["negative_prompt"] = negative_prompt
+    if seed is not None:
+        input_data["seed"] = seed
+    return input_data
+
+
+def _image_result(job: Job, width: int, height: int) -> Optional[ImageResult]:
+    """The image stored on a Job (``output.result``), or None if not there yet."""
+    result = job.result or {}
+    image = result.get("image")
+    if not isinstance(image, str) or not image:
+        return None
+    return ImageResult(
+        image_data=image,
+        image_format=result.get("format") or "png",
+        width=result.get("width") or width,
+        height=result.get("height") or height,
+        seed=result.get("seed"),
+        job_id=job.id,
+    )
+
+
+def _no_image(job: Job) -> JobFailedError:
+    return JobFailedError(
+        "The Job succeeded but no image arrived",
+        job_id=job.id,
+        error_code="no_image",
+    )
+
+
+def _stream_event(event: str, data: str) -> Optional[StreamEvent]:
+    """
+    Turn one server-sent event of ``/api/v1/jobs/:id/stream`` into a
+    StreamEvent, or None for an event this SDK does not know.
+    """
+    try:
+        parsed = json.loads(data) if data else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    if event == "state":
+        return StreamEvent(type=StreamEventType.STATUS, state=parsed.get("state"))
+    if event == "chunk":
+        content = parsed.get("content")
+        if isinstance(content, dict):
+            content = content.get("text")
+        return StreamEvent(type=StreamEventType.TOKEN, content=content)
+    if event == "progress":
+        return StreamEvent(
+            type=StreamEventType.PROGRESS,
+            step=parsed.get("step"),
+            total=parsed.get("total"),
+        )
+    if event == "image":
+        return StreamEvent(
+            type=StreamEventType.IMAGE,
+            image_data=parsed.get("image"),
+            image_format=parsed.get("format"),
+            width=parsed.get("width"),
+            height=parsed.get("height"),
+            seed=parsed.get("seed"),
+        )
+    if event == "result":
+        return StreamEvent(type=StreamEventType.RESULT, result=parsed)
+    if event == "complete":
+        return StreamEvent(
+            type=StreamEventType.DONE,
+            state=parsed.get("state"),
+            output=parsed.get("output"),
+        )
+    if event == "timeout":
+        return StreamEvent(
+            type=StreamEventType.ERROR,
+            error=parsed.get("message") or "Stream timeout",
+        )
+    return None
+
+
 class Client:
     """
     Synchronous client for the Archipelag.io API.
@@ -156,34 +318,7 @@ class Client:
 
     def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         """Handle API response and raise appropriate exceptions."""
-        if response.status_code == 200 or response.status_code == 201:
-            data: dict[str, Any] = response.json()
-            return data
-
-        try:
-            error_data = response.json()
-            message = error_data.get("error", {}).get("message", response.text)
-        except Exception:
-            message = response.text
-
-        if response.status_code == 401:
-            raise AuthenticationError(message, status_code=401)
-        elif response.status_code == 402:
-            raise InsufficientCreditsError(message, status_code=402)
-        elif response.status_code == 404:
-            raise NotFoundError(message, status_code=404)
-        elif response.status_code in (400, 422):
-            errors = error_data.get("errors") if "error_data" in dir() else None
-            raise ValidationError(message, errors=errors, status_code=422)
-        elif response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            raise RateLimitError(
-                message,
-                retry_after=int(retry_after) if retry_after else None,
-                status_code=429,
-            )
-        else:
-            raise ArchipelagError(message, status_code=response.status_code)
+        return _raise_for_status(response)
 
     # =========================================================================
     # Account
@@ -193,7 +328,7 @@ class Client:
         """Get current account information."""
         response = self._client.get("/api/v1/account")
         data = self._handle_response(response)
-        return Account(**data["data"])
+        return Account(**data)
 
     # =========================================================================
     # Jobs
@@ -214,29 +349,28 @@ class Client:
             "/api/v1/jobs",
             json={"workload": workload, "input": input},
         )
-        data = self._handle_response(response)
-        return Job(**data["data"])
+        return Job(**self._handle_response(response))
 
     def get_job(self, job_id: str) -> Job:
         """Get job by ID."""
         response = self._client.get(f"/api/v1/jobs/{job_id}")
-        data = self._handle_response(response)
-        return Job(**data["data"])
+        return Job(**self._handle_response(response))
 
-    def list_jobs(self, limit: int = 20, offset: int = 0) -> list[Job]:
-        """List recent jobs."""
-        response = self._client.get(
-            "/api/v1/jobs",
-            params={"limit": limit, "offset": offset},
-        )
+    def list_jobs(self, limit: int = 20) -> list[Job]:
+        """List your most recent jobs (up to 100). Results are left out of the list."""
+        response = self._client.get("/api/v1/jobs", params={"limit": limit})
         data = self._handle_response(response)
-        return [Job(**job) for job in data["data"]]
+        return [Job(**job) for job in data.get("jobs", [])]
 
-    def cancel_job(self, job_id: str) -> Job:
-        """Cancel a running job."""
+    def cancel_job(self, job_id: str) -> CancelJobResult:
+        """
+        Cancel a job that has not finished.
+
+        Raises:
+            ArchipelagError: with status_code 409 if the job already finished
+        """
         response = self._client.delete(f"/api/v1/jobs/{job_id}")
-        data = self._handle_response(response)
-        return Job(**data["data"])
+        return CancelJobResult(**self._handle_response(response))
 
     def wait_for_job(
         self,
@@ -245,7 +379,7 @@ class Client:
         timeout: Optional[float] = None,
     ) -> Job:
         """
-        Wait for a job to complete.
+        Wait for a job to finish.
 
         Args:
             job_id: Job ID to wait for
@@ -253,22 +387,18 @@ class Client:
             timeout: Maximum seconds to wait (None = no timeout)
 
         Returns:
-            The completed job
+            The succeeded job
 
         Raises:
-            JobFailedError: If the job fails
+            JobFailedError: If the job failed, was cancelled or expired
+                (``error_code`` is the state)
             TimeoutError: If timeout is exceeded
         """
         start = time.time()
         while True:
             job = self.get_job(job_id)
             if job.is_complete:
-                if job.status == JobStatus.FAILED:
-                    raise JobFailedError(
-                        job.error or "Job failed",
-                        job_id=job_id,
-                    )
-                return job
+                return _finished(job)
 
             if timeout and (time.time() - start) > timeout:
                 from archipelag.exceptions import TimeoutError
@@ -279,40 +409,30 @@ class Client:
 
     def stream_job(self, job_id: str) -> Iterator[StreamEvent]:
         """
-        Stream output from a job.
+        Stream a job's events as they happen.
+
+        Yields ``status``, ``token``, ``progress``, ``image``, ``result``,
+        then ``done`` (or ``error`` on a stream timeout); see StreamEvent.
 
         Args:
             job_id: Job ID to stream
-
-        Yields:
-            StreamEvent objects
         """
-        url = f"{self.base_url}/api/v1/jobs/{job_id}/stream"
-        with connect_sse(
-            self._client,
+        with self._client.stream(
             "GET",
-            url,
-        ) as event_source:
-            for sse in event_source.iter_sse():
-                yield self._parse_stream_event(sse.data)
-
-    def _parse_stream_event(self, data: str) -> StreamEvent:
-        """Parse SSE data into StreamEvent."""
-        import json
-
-        parsed = json.loads(data)
-        event_type = parsed.get("type", "token")
-
-        return StreamEvent(
-            type=StreamEventType(event_type),
-            content=parsed.get("content") or parsed.get("chunk"),
-            step=parsed.get("step"),
-            total=parsed.get("total"),
-            image_data=parsed.get("image_data"),
-            image_format=parsed.get("format"),
-            error=parsed.get("error"),
-            usage=Usage(**parsed["usage"]) if "usage" in parsed else None,
-        )
+            f"/api/v1/jobs/{job_id}/stream",
+            headers={"Accept": STREAM_ACCEPT, "Cache-Control": "no-store"},
+            timeout=max(self.timeout, JOB_STREAM_TIMEOUT),
+        ) as response:
+            if response.status_code != 200:
+                response.read()
+                self._handle_response(response)
+            for sse in EventSource(response).iter_sse():
+                event = _stream_event(sse.event, sse.data)
+                if event is None:
+                    continue
+                yield event
+                if event.type in (StreamEventType.DONE, StreamEventType.ERROR):
+                    return
 
     # =========================================================================
     # Workloads
@@ -322,13 +442,13 @@ class Client:
         """List available workloads."""
         response = self._client.get("/api/v1/workloads")
         data = self._handle_response(response)
-        return [Workload(**w) for w in data["data"]]
+        return [Workload(**w) for w in data.get("workloads", [])]
 
     def get_workload(self, slug: str) -> Workload:
         """Get workload by slug."""
         response = self._client.get(f"/api/v1/workloads/{slug}")
         data = self._handle_response(response)
-        return Workload(**data["data"])
+        return Workload(**data)
 
     # =========================================================================
     # API Keys
@@ -338,7 +458,7 @@ class Client:
         """List API keys."""
         response = self._client.get("/api/v1/api-keys")
         data = self._handle_response(response)
-        return [ApiKey(**k) for k in data["data"]]
+        return [ApiKey(**k) for k in data.get("api_keys", [])]
 
     def create_api_key(self, name: str) -> tuple[ApiKey, str]:
         """
@@ -350,9 +470,10 @@ class Client:
         """
         response = self._client.post("/api/v1/api-keys", json={"name": name})
         data = self._handle_response(response)
-        return ApiKey(**data["data"]), data["key"]
+        key = data["api_key"]
+        return ApiKey(**key), key["key"]
 
-    def delete_api_key(self, key_id: str) -> None:
+    def delete_api_key(self, key_id: Union[int, str]) -> None:
         """Delete an API key."""
         response = self._client.delete(f"/api/v1/api-keys/{key_id}")
         self._handle_response(response)
@@ -548,12 +669,13 @@ class Client:
         self,
         prompt: str,
         negative_prompt: Optional[str] = None,
-        width: int = 1024,
-        height: int = 1024,
-        steps: int = 30,
+        width: int = 512,
+        height: int = 512,
+        steps: int = 20,
         guidance_scale: float = 7.5,
         seed: Optional[int] = None,
-        workload: str = "sdxl",
+        workload: str = "diffusers-stable-diffusion",
+        timeout: Optional[float] = None,
     ) -> ImageResult:
         """
         Generate an image from a text prompt.
@@ -561,45 +683,37 @@ class Client:
         Args:
             prompt: Text description of the image
             negative_prompt: What to avoid in the image
-            width: Image width in pixels
-            height: Image height in pixels
+            width: Image width in pixels (256 to 1024, a multiple of 8)
+            height: Image height in pixels (256 to 1024, a multiple of 8)
             steps: Number of diffusion steps
             guidance_scale: How closely to follow the prompt
             seed: Random seed for reproducibility
-            workload: Workload to use (default: sdxl)
+            workload: Image Cargo to use (default: diffusers-stable-diffusion,
+                Stable Diffusion 1.5)
+            timeout: Maximum seconds to wait for the Job (None = no timeout)
 
         Returns:
             ImageResult with base64-encoded image data
+
+        Raises:
+            JobFailedError: If the Job failed, or succeeded without an image
+                (``error_code`` "no_image")
         """
-        input_data: dict[str, Any] = {
-            "prompt": prompt,
-            "width": width,
-            "height": height,
-            "steps": steps,
-            "guidance_scale": guidance_scale,
-        }
-        if negative_prompt:
-            input_data["negative_prompt"] = negative_prompt
-        if seed is not None:
-            input_data["seed"] = seed
-
-        job = self.create_job(workload, input_data)
-        job = self.wait_for_job(job.id)
-
-        # Parse image output
-        import json
-
-        output = json.loads(job.output or "{}")
-
-        return ImageResult(
-            image_data=output.get("image_data", ""),
-            image_format=output.get("format", "png"),
-            width=output.get("width", width),
-            height=output.get("height", height),
-            seed=output.get("seed"),
-            job_id=job.id,
-            usage=job.usage or Usage(),
+        input_data = _image_input(
+            prompt, negative_prompt, width, height, steps, guidance_scale, seed
         )
+        job = self.create_job(workload, input_data)
+        job = self.wait_for_job(job.id, timeout=timeout)
+
+        deadline = time.time() + IMAGE_WAIT
+        while True:
+            image = _image_result(job, width, height)
+            if image is not None:
+                return image
+            if time.time() >= deadline:
+                raise _no_image(job)
+            time.sleep(IMAGE_POLL)
+            job = self.get_job(job.id)
 
     def batch(
         self,
@@ -733,7 +847,7 @@ class Client:
 
             if progress.parent_state in ("succeeded", "failed", "cancelled"):
                 job = self.get_job(batch_id)
-                if job.status == JobStatus.FAILED:
+                if job.state == JobState.FAILED:
                     raise JobFailedError(job.error or "Batch failed", job_id=batch_id)
                 return BatchJob(
                     id=batch_id,
@@ -806,34 +920,7 @@ class AsyncClient:
 
     async def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         """Handle API response and raise appropriate exceptions."""
-        if response.status_code == 200 or response.status_code == 201:
-            data: dict[str, Any] = response.json()
-            return data
-
-        try:
-            error_data = response.json()
-            message = error_data.get("error", {}).get("message", response.text)
-        except Exception:
-            message = response.text
-
-        if response.status_code == 401:
-            raise AuthenticationError(message, status_code=401)
-        elif response.status_code == 402:
-            raise InsufficientCreditsError(message, status_code=402)
-        elif response.status_code == 404:
-            raise NotFoundError(message, status_code=404)
-        elif response.status_code in (400, 422):
-            errors = error_data.get("errors") if "error_data" in dir() else None
-            raise ValidationError(message, errors=errors, status_code=422)
-        elif response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            raise RateLimitError(
-                message,
-                retry_after=int(retry_after) if retry_after else None,
-                status_code=429,
-            )
-        else:
-            raise ArchipelagError(message, status_code=response.status_code)
+        return _raise_for_status(response)
 
     # =========================================================================
     # Jobs
@@ -845,14 +932,23 @@ class AsyncClient:
             "/api/v1/jobs",
             json={"workload": workload, "input": input},
         )
-        data = await self._handle_response(response)
-        return Job(**data["data"])
+        return Job(**await self._handle_response(response))
 
     async def get_job(self, job_id: str) -> Job:
         """Get job by ID."""
         response = await self._client.get(f"/api/v1/jobs/{job_id}")
+        return Job(**await self._handle_response(response))
+
+    async def list_jobs(self, limit: int = 20) -> list[Job]:
+        """List your most recent jobs (up to 100). Results are left out of the list."""
+        response = await self._client.get("/api/v1/jobs", params={"limit": limit})
         data = await self._handle_response(response)
-        return Job(**data["data"])
+        return [Job(**job) for job in data.get("jobs", [])]
+
+    async def cancel_job(self, job_id: str) -> CancelJobResult:
+        """Cancel a job that has not finished (409 if it already finished)."""
+        response = await self._client.delete(f"/api/v1/jobs/{job_id}")
+        return CancelJobResult(**await self._handle_response(response))
 
     async def wait_for_job(
         self,
@@ -860,19 +956,12 @@ class AsyncClient:
         poll_interval: float = 1.0,
         timeout: Optional[float] = None,
     ) -> Job:
-        """Wait for a job to complete."""
-        import asyncio
-
+        """Wait for a job to finish; see Client.wait_for_job."""
         start = time.time()
         while True:
             job = await self.get_job(job_id)
             if job.is_complete:
-                if job.status == JobStatus.FAILED:
-                    raise JobFailedError(
-                        job.error or "Job failed",
-                        job_id=job_id,
-                    )
-                return job
+                return _finished(job)
 
             if timeout and (time.time() - start) > timeout:
                 from archipelag.exceptions import TimeoutError
@@ -882,33 +971,23 @@ class AsyncClient:
             await asyncio.sleep(poll_interval)
 
     async def stream_job(self, job_id: str) -> AsyncIterator[StreamEvent]:
-        """Stream output from a job."""
-        url = f"{self.base_url}/api/v1/jobs/{job_id}/stream"
-        async with aconnect_sse(
-            self._client,
+        """Stream a job's events as they happen; see Client.stream_job."""
+        async with self._client.stream(
             "GET",
-            url,
-        ) as event_source:
-            async for sse in event_source.aiter_sse():
-                yield self._parse_stream_event(sse.data)
-
-    def _parse_stream_event(self, data: str) -> StreamEvent:
-        """Parse SSE data into StreamEvent."""
-        import json
-
-        parsed = json.loads(data)
-        event_type = parsed.get("type", "token")
-
-        return StreamEvent(
-            type=StreamEventType(event_type),
-            content=parsed.get("content") or parsed.get("chunk"),
-            step=parsed.get("step"),
-            total=parsed.get("total"),
-            image_data=parsed.get("image_data"),
-            image_format=parsed.get("format"),
-            error=parsed.get("error"),
-            usage=Usage(**parsed["usage"]) if "usage" in parsed else None,
-        )
+            f"/api/v1/jobs/{job_id}/stream",
+            headers={"Accept": STREAM_ACCEPT, "Cache-Control": "no-store"},
+            timeout=max(self.timeout, JOB_STREAM_TIMEOUT),
+        ) as response:
+            if response.status_code != 200:
+                await response.aread()
+                await self._handle_response(response)
+            async for sse in EventSource(response).aiter_sse():
+                event = _stream_event(sse.event, sse.data)
+                if event is None:
+                    continue
+                yield event
+                if event.type in (StreamEventType.DONE, StreamEventType.ERROR):
+                    return
 
     # =========================================================================
     # High-level helpers
@@ -1048,43 +1127,30 @@ class AsyncClient:
         self,
         prompt: str,
         negative_prompt: Optional[str] = None,
-        width: int = 1024,
-        height: int = 1024,
-        steps: int = 30,
+        width: int = 512,
+        height: int = 512,
+        steps: int = 20,
         guidance_scale: float = 7.5,
         seed: Optional[int] = None,
-        workload: str = "sdxl",
+        workload: str = "diffusers-stable-diffusion",
+        timeout: Optional[float] = None,
     ) -> ImageResult:
-        """Generate an image from a text prompt."""
-        input_data: dict[str, Any] = {
-            "prompt": prompt,
-            "width": width,
-            "height": height,
-            "steps": steps,
-            "guidance_scale": guidance_scale,
-        }
-        if negative_prompt:
-            input_data["negative_prompt"] = negative_prompt
-        if seed is not None:
-            input_data["seed"] = seed
-
-        job = await self.create_job(workload, input_data)
-        job = await self.wait_for_job(job.id)
-
-        # Parse image output
-        import json
-
-        output = json.loads(job.output or "{}")
-
-        return ImageResult(
-            image_data=output.get("image_data", ""),
-            image_format=output.get("format", "png"),
-            width=output.get("width", width),
-            height=output.get("height", height),
-            seed=output.get("seed"),
-            job_id=job.id,
-            usage=job.usage or Usage(),
+        """Generate an image from a text prompt; see Client.generate_image."""
+        input_data = _image_input(
+            prompt, negative_prompt, width, height, steps, guidance_scale, seed
         )
+        job = await self.create_job(workload, input_data)
+        job = await self.wait_for_job(job.id, timeout=timeout)
+
+        deadline = time.time() + IMAGE_WAIT
+        while True:
+            image = _image_result(job, width, height)
+            if image is not None:
+                return image
+            if time.time() >= deadline:
+                raise _no_image(job)
+            await asyncio.sleep(IMAGE_POLL)
+            job = await self.get_job(job.id)
 
     # =========================================================================
     # Server-side batch jobs
@@ -1171,7 +1237,7 @@ class AsyncClient:
 
             if progress.parent_state in ("succeeded", "failed", "cancelled"):
                 job = await self.get_job(batch_id)
-                if job.status == JobStatus.FAILED:
+                if job.state == JobState.FAILED:
                     raise JobFailedError(job.error or "Batch failed", job_id=batch_id)
                 return BatchJob(
                     id=batch_id,

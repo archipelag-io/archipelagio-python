@@ -204,7 +204,7 @@ class Client:
         Create a new job.
 
         Args:
-            workload: Workload slug (e.g., "llm-chat", "sdxl")
+            workload: Cargo slug (e.g., "gguf-qwen3.5-4b")
             input: Job input parameters
 
         Returns:

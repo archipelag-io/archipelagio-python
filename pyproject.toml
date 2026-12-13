@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "archipelag"
-version = "0.3.0"
+version = "0.3.1"
 description = "Official Python SDK for Archipelag.io distributed compute platform"
 readme = "README.md"
 license = "MIT"
@@ -41,7 +41,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://archipelag.io"
-Documentation = "https://docs.archipelag.io/sdk/python"
+Documentation = "https://docs.archipelag.io/sdks/python/"
 Repository = "https://github.com/archipelag-io/archipelagio-python"
 Issues = "https://github.com/archipelag-io/archipelagio-python/issues"
 

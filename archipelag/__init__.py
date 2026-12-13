@@ -60,7 +60,7 @@ from archipelag.models import (
 )
 from archipelag.tools import AgentResult, Tool, tool
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = [
     # Clients
     "Client",

@@ -5,6 +5,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
+### Fixed
+- The package's documentation link pointed to `docs.archipelag.io/sdk/python`, which does not exist. It now points to https://docs.archipelag.io/sdks/python/.
+
 ## [0.3.0] - 2026-12-12
 
 The Job, Cargo, account and API key calls now match the Coordinator API. Before this, they read a `data` wrapper the API never sends, so each of them failed.

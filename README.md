@@ -66,6 +66,7 @@ asyncio.run(main())
 - **Automatic retries** and error handling
 - **Cargo helpers** for chat, image generation, and more
 - **Tool calling**: turn Python functions into tools and let `run_agent` drive the loop
+- **Tool Cargos**: `client.tools.run` sends files, waits for the Job and decodes the files it returns
 
 ## API Reference
 
@@ -178,6 +179,38 @@ with open("output.png", "wb") as f:
     f.write(base64.b64decode(result.image_data))
 ```
 
+### Tool Cargos
+
+Tool Cargos are small sandboxed tools for files and data: `resize`,
+`convert-image`, `audio-convert`, `pdf-extract`, `xlsx-parse`,
+`language-detect` and more. The [Tool Reference](https://docs.archipelag.io/tools/reference/)
+lists each tool's input and result fields. `client.tools.run` base64-encodes
+your files into the input, submits the Job, waits for it and decodes the
+files in the result:
+
+```python
+result = client.tools.run(
+    "resize",
+    {"width": 320, "format": "webp"},  # the tool's other input fields
+    files="photo.jpg",  # a path, bytes or a binary file object
+)
+print(result["width"], result["height"])  # any result field
+result.save("image", "thumb.webp")  # or result.file("image").data
+
+# Name the field when a tool takes several files, or isn't in TOOL_FILE_FIELDS
+diff = client.tools.run("image-diff", files={"image_a": "a.png", "image_b": "b.png"})
+
+# Files nested in the result are found too, by path
+thumbs = client.tools.run("video-thumbnail", {"count": 3}, files="clip.mp4")
+for name, f in thumbs.files.items():  # "thumbnails[0].image", ...
+    f.save(f"{name}.{f.ext}")
+```
+
+A tool Job's input may be at most 6 MB as JSON, so the files of one Job can
+be about 4.5 MB together. A larger input raises `InputTooLargeError` before
+anything is sent. A Job the tool rejects raises `JobFailedError` with the
+tool's message. `AsyncClient` has the same `await client.tools.run(...)`.
+
 ### Batch Processing
 
 ```python
@@ -269,6 +302,11 @@ except JobFailedError as e:
 except ArchipelagError as e:
     print(f"API error: {e}")
 ```
+
+Every API error has `status_code` (also `status`), `message`, `code` (the
+API's short error code such as `"not_found"`, or `None`), `details` (a dict
+of further fields, such as the fields that failed validation) and
+`response_body`.
 
 ## Contributing
 

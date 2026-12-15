@@ -21,6 +21,7 @@ from archipelag.exceptions import (
     NotFoundError,
     RateLimitError,
     ValidationError,
+    parse_error_body,
 )
 from archipelag.models import (
     Account,
@@ -38,6 +39,7 @@ from archipelag.models import (
     Usage,
     Workload,
 )
+from archipelag.tool_cargos import AsyncTools, Tools
 from archipelag.tools import (
     DEFAULT_MAX_STEPS,
     AgentResult,
@@ -48,6 +50,7 @@ from archipelag.tools import (
     run_call,
 )
 
+SDK_VERSION = "0.4.0"
 DEFAULT_BASE_URL = "https://app.archipelag.io"
 # Servers that only accept JSON reject a bare text/event-stream Accept
 STREAM_ACCEPT = "text/event-stream, application/json"
@@ -121,42 +124,33 @@ def _raise_for_status(response: httpx.Response) -> dict[str, Any]:
         data: dict[str, Any] = response.json()
         return data
 
-    errors: Optional[dict[str, Any]] = None
     try:
         body = response.json()
     except Exception:
         body = None
 
-    message = response.text
-    if isinstance(body, dict):
-        error = body.get("error")
-        if isinstance(error, dict):
-            # Chat completions: {"error": {"message": ...}}
-            message = error.get("message") or message
-        else:
-            # Everything else: {"error": "code", "message": ...}
-            message = body.get("message") or error or message
-        details = body.get("details") or body.get("errors")
-        errors = details if isinstance(details, dict) else None
+    message, code, details = parse_error_body(body, response.text or response.reason_phrase)
+    extra: dict[str, Any] = {"response_body": body, "code": code, "details": details}
 
     status = response.status_code
     if status == 401:
-        raise AuthenticationError(message, status_code=401)
+        raise AuthenticationError(message, status_code=401, **extra)
     elif status == 402:
-        raise InsufficientCreditsError(message, status_code=402)
+        raise InsufficientCreditsError(message, status_code=402, **extra)
     elif status == 404:
-        raise NotFoundError(message, status_code=404)
-    elif status in (400, 422):
-        raise ValidationError(message, errors=errors, status_code=status)
+        raise NotFoundError(message, status_code=404, **extra)
+    elif status in (400, 413, 422):
+        raise ValidationError(message, errors=details or None, status_code=status, **extra)
     elif status == 429:
         retry_after = response.headers.get("Retry-After")
         raise RateLimitError(
             message,
-            retry_after=int(retry_after) if retry_after else None,
+            retry_after=int(retry_after) if retry_after and retry_after.isdigit() else None,
             status_code=429,
+            **extra,
         )
     else:
-        raise ArchipelagError(message, status_code=status)
+        raise ArchipelagError(message, status_code=status, **extra)
 
 
 def _finished(job: Job) -> Job:
@@ -301,10 +295,12 @@ class Client:
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "archipelag-python/0.3.1",
+                "User-Agent": f"archipelag-python/{SDK_VERSION}",
             },
             timeout=timeout,
         )
+        #: Run tool Cargos (resize, convert-image, pdf-extract, ...); see ``Tools``
+        self.tools = Tools(self)
 
     def __enter__(self) -> "Client":
         return self
@@ -903,10 +899,12 @@ class AsyncClient:
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "archipelag-python/0.3.1",
+                "User-Agent": f"archipelag-python/{SDK_VERSION}",
             },
             timeout=timeout,
         )
+        #: Run tool Cargos; see ``AsyncTools``
+        self.tools = AsyncTools(self)
 
     async def __aenter__(self) -> "AsyncClient":
         return self

@@ -5,6 +5,20 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+### Added
+- `client.tools.run(slug, input=None, files=None, *, wait=True, timeout=300, poll_interval=1)` runs a tool Cargo (`resize`, `convert-image`, `pdf-extract`, ...). It base64-encodes the files into the input, submits the Job, waits for it and returns a `ToolResult`. `AsyncClient` has the same as `await client.tools.run(...)`.
+  - `files` is a mapping of input field to a file (a path, bytes or a binary file object) or a list of files. For the tools in `TOOL_FILE_FIELDS` (resize, ocr, audio-convert, video-thumbnail, pdf-extract, pdf-merge, xlsx-parse, ...) it can be the file, or list of files, alone.
+  - `ToolResult`: `raw` is the result object; `result["field"]` reads a field. `files` maps every base64 file in it whose type is known from its first bytes (images, audio, video, PDF, ZIP) to a `ToolFile` (`data`, `mime`, `ext`, `save(path)`), keyed by path such as `"image"` or `"thumbnails[0].image"`. `file(name)` decodes any base64 field; `save(name, path)` and `save_all(directory)` write files.
+  - `wait=False` returns the submitted Job; `client.tools.wait(job)` waits for it later.
+  - `build_input(slug, input, files)` builds a tool Job's input without sending it.
+- `InputTooLargeError` (a `ValidationError`): a tool Job's input is over 6 MB as JSON (`TOOL_INPUT_LIMIT`), so files of about 4.5 MB together. It is raised before the Job is sent.
+- Every `ArchipelagError` has `code`, `details` and `status` (the same as `status_code`). The SDK reads all three error bodies of the API: `{"error": "<code>", "message", "details"}`, `{"error": "<text>"}`, and the OpenAI-compatible `{"error": {"message", "type", "code"}}`. `response_body` is now set on every API error.
+
+### Changed
+- HTTP 413 raises `ValidationError` (it was `ArchipelagError`; `ValidationError` is a subclass of it).
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed

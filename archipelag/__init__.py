@@ -29,12 +29,17 @@ Example usage:
         [{"role": "user", "content": "Weather in Oslo?"}], tools=[get_weather]
     )
     print(result.content)
+
+    # Tool Cargos: files in, files out
+    result = client.tools.run("resize", {"width": 320, "format": "webp"}, files="photo.jpg")
+    result.save("image", "thumb.webp")
 """
 
 from archipelag.client import AsyncClient, Client
 from archipelag.exceptions import (
     ArchipelagError,
     AuthenticationError,
+    InputTooLargeError,
     InsufficientCreditsError,
     JobFailedError,
     NotFoundError,
@@ -58,9 +63,18 @@ from archipelag.models import (
     Usage,
     Workload,
 )
+from archipelag.tool_cargos import (
+    TOOL_FILE_FIELDS,
+    TOOL_INPUT_LIMIT,
+    AsyncTools,
+    ToolFile,
+    ToolResult,
+    Tools,
+    build_input,
+)
 from archipelag.tools import AgentResult, Tool, tool
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 __all__ = [
     # Clients
     "Client",
@@ -69,6 +83,14 @@ __all__ = [
     "AgentResult",
     "Tool",
     "tool",
+    # Tool Cargos
+    "AsyncTools",
+    "Tools",
+    "ToolFile",
+    "ToolResult",
+    "TOOL_FILE_FIELDS",
+    "TOOL_INPUT_LIMIT",
+    "build_input",
     # Models
     "BatchChild",
     "BatchConfig",
@@ -89,6 +111,7 @@ __all__ = [
     "ArchipelagError",
     "AuthenticationError",
     "RateLimitError",
+    "InputTooLargeError",
     "InsufficientCreditsError",
     "JobFailedError",
     "NotFoundError",

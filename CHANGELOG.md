@@ -5,6 +5,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Documented `continue_final_message=True` for `chat_completion` and `chat_completion_stream`: it carries an answer that ended with `finish_reason` `"length"` on from its last character. The SDK passes it through, so 0.4.0 can use it too.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

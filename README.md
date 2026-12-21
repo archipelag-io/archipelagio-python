@@ -126,6 +126,26 @@ for chunk in client.chat_completion_stream(messages):
     print(chunk["choices"][0]["delta"].get("content", ""), end="")
 ```
 
+An answer that reaches `max_tokens` ends with `finish_reason` `"length"`. Send it back
+with `continue_final_message=True` to get the rest: the model goes on from its last
+character, and the response holds only the new text.
+
+```python
+messages = [{"role": "user", "content": "Tell me the history of lighthouses."}]
+choice = client.chat_completion(messages, model="gguf-qwen3.5-4b")["choices"][0]
+answer = choice["message"]["content"]
+
+while choice["finish_reason"] == "length":
+    choice = client.chat_completion(
+        [*messages, {"role": "assistant", "content": answer}],
+        model="gguf-qwen3.5-4b",
+        continue_final_message=True,
+    )["choices"][0]
+    answer += choice["message"]["content"]
+```
+
+This works with GGUF models, without `tools` or `response_format`.
+
 ### Tool Calling and Agents
 
 Decorate a function with `@tool`; its signature and docstring become the

@@ -300,3 +300,18 @@ async def test_async_run_agent_awaits_async_tools(httpx_mock):
     contents = [m["content"] for m in result.messages if m["role"] == "tool"]
     assert contents == ["found x", "found y"]
     await client.close()
+
+
+def test_a_cut_answer_can_be_continued(httpx_mock):
+    httpx_mock.add_response(url=URL, json=completion({"role": "assistant", "content": " sea."}))
+    messages = [
+        {"role": "user", "content": "Why tides?"},
+        {"role": "assistant", "content": "The moon pulls on the"},
+    ]
+    with Client(api_key="ak_test") as client:
+        response = client.chat_completion(messages, continue_final_message=True)
+
+    # The space before the next word is part of the answer
+    assert response["choices"][0]["message"]["content"] == " sea."
+    assert sent_json(httpx_mock)["continue_final_message"] is True
+    assert sent_json(httpx_mock)["messages"] == messages

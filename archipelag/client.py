@@ -494,7 +494,10 @@ class Client:
             model: A Cargo slug, an OpenAI alias, or "auto"
             tools: `Tool`s, plain functions, or OpenAI tool definitions
             **params: Any other OpenAI parameter (temperature, max_tokens,
-                tool_choice, response_format, seed, stop, enable_thinking...)
+                tool_choice, response_format, seed, stop, enable_thinking...).
+                `continue_final_message=True` goes on with the last message,
+                an assistant message cut off by `max_tokens`; the response
+                holds only the new text
 
         Returns:
             The OpenAI-shaped response (`choices[0].message` may hold

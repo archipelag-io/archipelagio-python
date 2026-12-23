@@ -1,10 +1,15 @@
+<a href="https://docs.archipelag.io/sdks/python/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.png">
+    <img src=".github/assets/banner-light.png" alt="Archipelag.io banner: Archipelag.io in Python, sync and async.">
+  </picture>
+</a>
+
 <p align="center">
   <a href="https://pypi.org/project/archipelag/"><img src="https://img.shields.io/pypi/v/archipelag?color=blue" alt="PyPI"></a>
   <a href="https://pypi.org/project/archipelag/"><img src="https://img.shields.io/pypi/pyversions/archipelag" alt="Python versions"></a>
   <a href="https://github.com/archipelag-io/archipelagio-python/blob/main/LICENSE"><img src="https://img.shields.io/github/license/archipelag-io/archipelagio-python" alt="License"></a>
 </p>
-
-# Archipelag.io Python SDK
 
 Official Python SDK for the [Archipelag.io](https://archipelag.io) distributed compute platform.
 
